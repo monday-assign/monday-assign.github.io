@@ -46,12 +46,22 @@
   .giveup label { white-space:nowrap; font-variant-numeric:tabular-nums; }
   details { margin-top:10px; } summary { cursor:pointer; color:var(--muted); }
   .hidden { display:none; }
+  .tabs { display:flex; gap:6px; margin:14px 0 0; flex-wrap:wrap; }
+  .tab { margin:0; border-radius:8px 8px 0 0; border-bottom:none; color:var(--muted); }
+  .tab.on { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); font-weight:600; }
+  tr.star td { color:var(--muted); }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>Patient Assignment</h1>
   <span class="lock">🔒 Works offline. This page cannot send data anywhere; the list stays on this computer.</span>
+  <div class="tabs" role="tablist">
+    <button class="tab on" data-view="mondayView">Monday assignment</button>
+    <button class="tab" data-view="weekendView">Weekend assignment</button>
+  </div>
+
+<div id="mondayView">
 
   <div class="card">
     <h2><span class="step">1</span>Load the anonymized list</h2>
@@ -129,6 +139,58 @@
     </div>
     <p class="help">These named buttons only work once every new doctor has a name. The buttons further up always give the A, B, C version.</p>
   </div>
+</div>
+<div id="weekendView" class="hidden">
+  <div class="card">
+    <h2><span class="step">1</span>Load the weekend list</h2>
+    <p class="help">The list has three columns: a <b>label</b> ("*" means the patient does not need to be seen; blank means they do), <b>bed location</b> and <b>doctor</b>, one patient per row. Choose the CSV file, or copy the three columns from Excel and paste them. Rows are never reordered or removed.</p>
+    <div class="row">
+      <input type="file" id="wkFile" accept=".csv,.txt,.tsv">
+      <span class="muted">or</span>
+      <button id="wkTogglePaste">Paste from Excel…</button>
+    </div>
+    <div id="wkPasteArea" class="hidden">
+      <textarea id="wkPaste" placeholder="Paste the rows here (label, location, doctor)"></textarea>
+      <button id="wkUsePaste" class="primary">Use pasted rows</button>
+    </div>
+    <div id="wkLoadInfo"></div>
+    <div id="wkColPick" class="row hidden"></div>
+    <div id="wkStats"></div>
+  </div>
+
+  <div class="card hidden" id="wkRosterCard">
+    <h2><span class="step">2</span>Weekend roster</h2>
+    <p class="help">Mark each rounding doctor who remains for the weekend. Remaining doctors keep their own patients who need to be seen; everyone else's are pooled and shared out by location so the numbers come out even.</p>
+    <div class="scrollx"><table id="wkRoster"></table></div>
+    <div class="row">
+      <label>New doctor(s) joining, if any (names, separated by semicolons): <input type="text" id="wkNew" size="30" placeholder="e.g. Smith; Lee"></label>
+      <span class="muted" id="wkCountNote"></span>
+    </div>
+    <div class="row">
+      <label>Roamer (one doctor who may cover both towers to even out numbers): <select id="wkRoamer"></select></label>
+    </div>
+    <p class="help">Only patients without a "*" are assigned. Starred patients, ED patients and new admits are left blank for now.</p>
+    <div class="row"><button class="primary" id="wkRun">Assign patients</button></div>
+  </div>
+
+  <div class="card hidden" id="wkResultCard">
+    <h2><span class="step">3</span>Review and export</h2>
+    <div id="wkWarnings"></div>
+    <h3>Patients to be seen, per doctor</h3>
+    <div class="scrollx"><table id="wkSummary"></table></div>
+    <div class="row">
+      <button class="primary" id="wkCopyCol">Copy "Final" and "Suggested" columns</button>
+      <button id="wkCopyAll">Copy whole table</button>
+      <button id="wkDl">Download CSV</button>
+      <span id="wkCopied" class="muted"></span>
+    </div>
+    <p class="help">In the output, the doctor column becomes <b>Final</b>, which keeps the name of a remaining doctor on their own rows (as a template) and is blank for everyone else. Next to it, <b>Suggested</b> shows the suggested doctor by last name for patients who need to be seen, and is blank for starred, ED and new-admit rows. You can change any assigned patient with the dropdown.</p>
+    <div class="row">
+      <label>Show: <select id="wkFilter"></select></label>
+    </div>
+    <div class="scroll"><table id="wkPatients"></table></div>
+  </div>
+</div>
 </div>
 
 <script>
@@ -726,6 +788,334 @@ async function copyNamed(text, msg) {
 $("#copyNamed").onclick = () => copyNamed(S.result.doctor.map((d, i) => finalName(i) + "\t" + label(d)).join("\n"), `Copied ${S.result.doctor.length} named rows (Final, Suggested).`);
 $("#copyAllNamed").onclick = () => copyNamed(exportRows(true).map(r => r.map(c => String(c).replace(/[\t\r\n]+/g, " ")).join("\t")).join("\n"), "Copied the whole named table.");
 $("#dlNamed").onclick = () => { if (namesComplete()) downloadCsv(true); };
+
+/* =====================================================================
+   WEEKEND ASSIGNMENT
+   Only patients without "*" who are on a ward are assigned. Remaining doctors keep their own;
+   everyone else's are pooled and dealt out by location, evenly, one tower per doctor (plus one optional roamer).
+   Starred, ED and new-admit rows are left blank.
+   ===================================================================== */
+const isStar = v => String(v || "").includes("*");
+
+function weekendAssign(patients, roster, cfg) {
+  // patients: [{star, loc, prev}] ; roster: { remain:[names], newDocs:[names], roamer:"auto"|"none"|"doc:<name>" }
+  const warnings = [], info = [];
+  const site = commonSite(patients.map(p => p.loc));
+  const P = patients.map((p, i) => Object.assign({ i, star: isStar(p.star), prev: String(p.prev || "").trim(), isNew: isNewAdmit(p.prev) }, parseLocation(p.loc, site, cfg)));
+  P.forEach(p => { p.todo = !p.star && !p.isNew && !p.isED && (p.tower === "EW" || p.tower === "NS"); });
+  const out = new Array(P.length).fill(""), reason = new Array(P.length).fill("");
+  const docs = [];
+  const mk = (name, stay) => { const d = { name, stay, home: null, pts: [] }; docs.push(d); return d; };
+  const give = (d, p, why) => { d.pts.push(p); out[p.i] = d.name; reason[p.i] = why; };
+  const take = (d, p) => d.pts.splice(d.pts.indexOf(p), 1);
+  const kept = (d, p) => d.stay && p.prev === d.name;
+  const unitCount = (d, u) => d.pts.filter(p => p.unit === u).length;
+  const towerName = { EW: "old (E/W)", NS: "new (N/S)" };
+  const nat = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
+  const byPlace = (a, b) => nat(a.unit, b.unit) || nat(patients[a.i].loc, patients[b.i].loc) || a.i - b.i;
+
+  const remain = {};
+  roster.remain.forEach(n => remain[n] = mk(n, true));
+  roster.newDocs.forEach(n => { if (!remain[n] && !docs.some(d => d.name === n)) mk(n, false); });
+  const unknown = [...new Set(P.filter(p => !p.star && !p.isNew && !p.isED && p.tower === "?").map(p => p.unit))];
+  if (unknown.length) warnings.push(`I could not tell which tower these units are in, so their patients were left blank: ${unknown.join(", ")}. Add them under Settings on the Monday tab, then assign again.`);
+  if (!docs.length) { warnings.push("No doctor is marked as remaining and no new doctor was added, so nothing was assigned."); return { doctor: out, reason, docs: [], warnings, info, P }; }
+
+  // remaining doctors keep their own patients who need to be seen; the rest are pooled
+  const pool = { EW: [], NS: [] };
+  P.filter(p => p.todo).forEach(p => { const d = remain[p.prev]; if (d) give(d, p, "Kept (remaining doctor)"); else pool[p.tower].push(p); });
+
+  // home tower: where most of a remaining doctor's own patients are; new doctors (and remaining doctors with none) are placed to balance the towers
+  docs.forEach(d => { const c = { EW: 0, NS: 0 }; d.pts.forEach(p => c[p.tower]++); d.home = c.EW + c.NS ? (c.EW >= c.NS ? "EW" : "NS") : null; });
+  const ward = { EW: 0, NS: 0 }; P.filter(p => p.todo).forEach(p => ward[p.tower]++);
+  const flex = docs.filter(d => !d.home);
+  const fixed = { EW: docs.filter(d => d.home === "EW").length, NS: docs.filter(d => d.home === "NS").length };
+  const per = (w, n) => w === 0 ? 0 : n === 0 ? Infinity : w / n;
+  let best = null;
+  for (let e = 0; e <= flex.length; e++) {
+    const a = per(ward.EW, fixed.EW + e), b = per(ward.NS, fixed.NS + flex.length - e);
+    const key = [Math.max(Math.ceil(a), Math.ceil(b)), Math.abs(a - b)];
+    if (!best || key[0] < best.key[0] || (key[0] === best.key[0] && key[1] < best.key[1])) best = { e, key };
+  }
+  flex.forEach((d, k) => d.home = k < best.e ? "EW" : "NS");
+
+  // deal the pool tower by tower: totals level, remaining doctors take patients near their own, new doctors take runs of neighbouring beds
+  ["EW", "NS"].forEach(t => {
+    const team = docs.filter(d => d.home === t);
+    const rest = pool[t].sort(byPlace);
+    if (!team.length) {
+      if (rest.length) warnings.push(`No doctor is in the ${towerName[t]} tower, so its ${rest.length} pooled patients went to doctors in the other tower.`);
+      rest.forEach(p => give(docs.slice().sort((a, b) => a.pts.length - b.pts.length)[0], p, "No doctor available in this tower"));
+      return;
+    }
+    const quota = new Map(team.map(d => [d, 0]));
+    for (let n = 0; n < rest.length; n++) {
+      const d = team.slice().sort((a, b) => (a.pts.length + quota.get(a)) - (b.pts.length + quota.get(b)) || a.stay - b.stay)[0];
+      quota.set(d, quota.get(d) + 1);
+    }
+    team.filter(d => d.stay).forEach(d => {
+      for (let n = 0; n < quota.get(d); n++) {
+        const near = p => unitCount(d, p.unit) ? -unitCount(d, p.unit)
+          : 100 + Math.min(...d.pts.filter(q => q.floor).map(q => Math.abs(q.floor - p.floor)), 50);
+        const p = rest.slice().sort((a, b) => near(a) - near(b) || byPlace(a, b))[0];
+        rest.splice(rest.indexOf(p), 1); give(d, p, "Added to a remaining doctor (nearby patient)");
+      }
+    });
+    team.filter(d => !d.stay).forEach(d => rest.splice(0, quota.get(d)).forEach(p => give(d, p, "Pooled and shared out by location")));
+  });
+
+  // even out within a tower: only pooled patients move, by location
+  const evenOut = () => {
+    for (let n = 0; n < 500; n++) {
+      let m = null;
+      docs.forEach(from => docs.forEach(to => {
+        const diff = from.pts.length - to.pts.length;
+        if (from === to || diff < 2 || (m && diff <= m.diff)) return;
+        const movable = from.pts.filter(p => !kept(from, p) && p.tower === to.home);
+        if (!movable.length) return;
+        const score = p => -(unitCount(to, p.unit) ? 3 : 0) - (p.floor && to.pts.some(q => q.floor === p.floor && q.tower === p.tower) ? 1 : 0) + unitCount(from, p.unit) * 0.5;
+        m = { diff, from, to, p: movable.slice().sort((a, b) => score(a) - score(b) || b.i - a.i)[0] };
+      }));
+      if (!m) break;
+      take(m.from, m.p); give(m.to, m.p, "Moved to even out numbers");
+    }
+  };
+  evenOut();
+
+  // one roamer from the lighter tower may take pooled patients from the busier one (from one floor where possible)
+  let roamer = null, heavy = null;
+  const avg = t => { const l = docs.filter(d => d.home === t); return l.length ? l.reduce((n, d) => n + d.pts.length, 0) / l.length : null; };
+  const spread = () => Math.max(...docs.map(d => d.pts.length)) - Math.min(...docs.map(d => d.pts.length));
+  if (roster.roamer !== "none" && avg("EW") !== null && avg("NS") !== null && spread() >= 2 && avg("EW") !== avg("NS")) {
+    heavy = avg("EW") > avg("NS") ? "EW" : "NS";
+    const light = heavy === "EW" ? "NS" : "EW";
+    const lightTeam = docs.filter(d => d.home === light);
+    if (roster.roamer.startsWith("doc:")) {
+      const c = docs.find(d => d.name === roster.roamer.slice(4));
+      if (c && c.home === light) roamer = c;
+      else if (c) info.push(`${c.name} works in the ${towerName[heavy]} tower, which is the busier one, so roaming wouldn't even out the numbers. No roamer was used; choose a doctor from the ${towerName[light]} tower instead.`);
+    } else {
+      // a remaining doctor who already has some of their own patients in the busier tower roams first, then any remaining doctor, then a new one
+      const fewest = l => l.slice().sort((a, b) => a.pts.length - b.pts.length)[0];
+      roamer = fewest(lightTeam.filter(d => d.stay && d.pts.some(p => p.tower === heavy))) || fewest(lightTeam.filter(d => d.stay)) || fewest(lightTeam);
+    }
+    let moved = 0;
+    for (let n = 0; n < 300 && roamer; n++) {
+      const lightMin = Math.min(...lightTeam.map(d => d.pts.length));
+      const heavyTeam = docs.filter(d => d.home === heavy);
+      const heavyMax = Math.max(...heavyTeam.map(d => d.pts.length));
+      if (heavyMax - lightMin < 2 || roamer.pts.length >= heavyMax) break;
+      // the roamer only takes a patient if it leaves them no higher than the giver, unless they can pass one of their own-tower pooled patients on
+      const canPass = roamer.pts.some(p => p.tower === light && !kept(roamer, p)) && lightTeam.some(d => d !== roamer && d.pts.length < roamer.pts.length);
+      const cands = heavyTeam.filter(d => d.pts.length > lightMin && d.pts.length - roamer.pts.length >= (canPass ? 1 : 2))
+        .flatMap(d => d.pts.filter(p => p.tower === heavy && !kept(d, p)).map(p => ({ d, p })));
+      if (!cands.length) break;
+      const onFloor = f => cands.filter(c => c.p.floor === f).length;
+      const hasHeavy = roamer.pts.some(q => q.tower === heavy);
+      const score = ({ d, p }) => -10 * unitCount(roamer, p.unit) - (p.floor && roamer.pts.some(q => q.floor === p.floor && q.tower === heavy) ? 20 : 0)
+        - (hasHeavy ? 0 : onFloor(p.floor)) - d.pts.length + unitCount(d, p.unit) / 10;
+      const { d: from, p } = cands.slice().sort((x, y) => score(x) - score(y) || y.p.i - x.p.i)[0];
+      take(from, p); give(roamer, p, `Moved to ${roamer.name}, the roamer (covers both towers), to even out numbers`);
+      moved++;
+      evenOut();
+    }
+    if (!moved) roamer = null;
+    else info.push(`${roamer.name} also covers part of the ${towerName[heavy]} tower (${roamer.pts.filter(p => p.tower === heavy).length} patients) to even out numbers between the towers. ${roamer.name} is the roamer.`);
+  }
+  if (!roamer && roster.roamer === "none" && avg("EW") !== null && avg("NS") !== null && Math.abs(avg("EW") - avg("NS")) >= 1)
+    info.push(`Roamer is off, so the towers are uneven: the old (E/W) tower averages ${avg("EW").toFixed(1)} patients per doctor and the new (N/S) tower ${avg("NS").toFixed(1)}.`);
+
+  // tidy-up by location: swap pooled patients one-for-one so a unit stays with one doctor (totals unchanged)
+  const wardUnits = pts => new Set(pts.map(p => p.unit)).size;
+  for (let n = 0; n < 200; n++) {
+    let bestSwap = null;
+    docs.forEach(Y => docs.forEach(X => {
+      if (X === Y || X.home !== Y.home) return;
+      const pieces = {};
+      Y.pts.forEach(p => { if (!kept(Y, p) && p.tower === X.home) (pieces[p.unit] ||= []).push(p); });
+      Object.entries(pieces).forEach(([u, ps]) => {
+        if (unitCount(X, u) <= ps.length) return;
+        const back = X.pts.filter(q => q.unit !== u && !kept(X, q) && q.tower === Y.home)
+          .sort((a, b) => (unitCount(Y, a.unit) ? 0 : 1) - (unitCount(Y, b.unit) ? 0 : 1) || unitCount(X, a.unit) - unitCount(X, b.unit) || b.i - a.i)
+          .slice(0, ps.length);
+        if (back.length < ps.length) return;
+        const X2 = X.pts.filter(q => !back.includes(q)).concat(ps), Y2 = Y.pts.filter(q => !ps.includes(q)).concat(back);
+        const gain = wardUnits(X.pts) + wardUnits(Y.pts) - wardUnits(X2) - wardUnits(Y2);
+        if (gain > 0 && (!bestSwap || gain > bestSwap.gain)) bestSwap = { X, Y, ps, back, gain, u };
+      });
+    }));
+    if (!bestSwap) break;
+    bestSwap.ps.forEach(p => { take(bestSwap.Y, p); give(bestSwap.X, p, `Kept ${bestSwap.u} together with one doctor`); });
+    bestSwap.back.forEach(p => { take(bestSwap.X, p); give(bestSwap.Y, p, `Swapped so ${bestSwap.u} stays with one doctor`); });
+  }
+
+  docs.forEach(d => { if (new Set(d.pts.map(p => p.tower)).size > 1 && d !== roamer) warnings.push(`${d.name} has patients in both towers (their own patients are kept).`); });
+  return { doctor: out, reason, docs: docs.map(d => ({ name: d.name, stay: d.stay, home: d.home })), warnings, info, P, roamer: roamer && roamer.name };
+}
+
+/* ---------- weekend page ---------- */
+let WK = { rows: [], header: null, cStar: 0, cLoc: 1, cDoc: 2, result: null };
+document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === b));
+  ["mondayView", "weekendView"].forEach(v => $("#" + v).classList.toggle("hidden", v !== b.dataset.view));
+});
+$("#wkFile").onchange = async e => { const f = e.target.files[0]; if (f) wkLoad(await f.text(), f.name); };
+$("#wkTogglePaste").onclick = () => $("#wkPasteArea").classList.toggle("hidden");
+$("#wkUsePaste").onclick = () => { if ($("#wkPaste").value.trim()) wkLoad($("#wkPaste").value, "pasted rows"); };
+
+function wkLoad(text, label) {
+  const rows = parseTable(text);
+  if (!rows.length) { $("#wkLoadInfo").innerHTML = `<div class="box bad">I could not find any rows in ${esc(label)}.</div>`; return; }
+  const width = Math.max(3, ...rows.map(r => r.length));
+  rows.forEach(r => { while (r.length < width) r.push(""); });
+  WK.header = rows.length > 1 && !rows[0].some(c => /\d/.test(c)) && !rows[0].some(c => c.includes("*")) ? rows.shift() : null;
+  WK.rows = rows;
+  const cols = [...Array(width).keys()];
+  const score = (c, re) => rows.filter(r => re.test(r[c])).length;
+  WK.cStar = cols.slice().sort((a, b) => score(b, /^\s*\*?\s*$/) - score(a, /^\s*\*?\s*$/) || score(b, /\*/) - score(a, /\*/))[0];
+  const rest = cols.filter(c => c !== WK.cStar);
+  WK.cLoc = rest.slice().sort((a, b) => score(b, /[A-Za-z].*\d|\bED\b/) - score(a, /[A-Za-z].*\d|\bED\b/))[0];
+  WK.cDoc = rest.filter(c => c !== WK.cLoc).sort((a, b) => score(b, /,|\bMD\b|new adm/i) - score(a, /,|\bMD\b|new adm/i))[0];
+  $("#wkLoadInfo").innerHTML = `<div class="box ok">Loaded <b>${rows.length}</b> patients from ${esc(label)}${WK.header ? " (first row used as headings)" : ""}.</div>`;
+  const name = c => WK.header ? `${WK.header[c] || "Column " + (c + 1)}` : `Column ${c + 1} (e.g. ${String((rows.find(r => r[c].trim()) || rows[0])[c]).slice(0, 22) || "empty"})`;
+  const sel = (id, lab, v) => `<label>${lab}: <select id="${id}">${cols.map(c => `<option value="${c}" ${c === v ? "selected" : ""}>${esc(name(c))}</option>`).join("")}</select></label>`;
+  $("#wkColPick").innerHTML = sel("wkcStar", "Label (*)", WK.cStar) + sel("wkcLoc", "Bed location", WK.cLoc) + sel("wkcDoc", "Doctor", WK.cDoc);
+  $("#wkColPick").classList.remove("hidden");
+  [["wkcStar", "cStar"], ["wkcLoc", "cLoc"], ["wkcDoc", "cDoc"]].forEach(([id, k]) => $("#" + id).onchange = e => { WK[k] = +e.target.value; wkBuild(); });
+  wkBuild();
+}
+const wkPatients = () => WK.rows.map(r => ({ star: r[WK.cStar], loc: r[WK.cLoc], prev: r[WK.cDoc] }));
+
+function wkBuild() {
+  const cfg = getCfg(), pts = wkPatients(), site = commonSite(pts.map(p => p.loc));
+  // summary: patients to be seen (no *) and not (*) by tower, then by unit
+  const cat = p => { if (isNewAdmit(p.prev)) return "NEW"; return parseLocation(p.loc, site, cfg).tower; };
+  const c = { u: { EW: 0, NS: 0, ED: 0, NEW: 0, "?": 0 }, s: { EW: 0, NS: 0, ED: 0, NEW: 0, "?": 0 } };
+  const byUnit = {};
+  pts.forEach(p => {
+    const k = isStar(p.star) ? "s" : "u"; c[k][cat(p)]++;
+    const L = parseLocation(p.loc, site, cfg), u = isNewAdmit(p.prev) ? "New admit" : L.unit;
+    (byUnit[u] ||= { u: 0, s: 0, t: isNewAdmit(p.prev) ? "NEW" : L.tower })[k]++;
+  });
+  const tot = k => Object.values(c[k]).reduce((a, b) => a + b, 0);
+  const line = (label, k, note) => `<tr><td>${label}</td><td class="n"><b>${c.u[k]}</b></td><td class="n">${c.s[k]}</td><td class="n">${c.u[k] + c.s[k]}</td><td class="muted">${note}</td></tr>`;
+  const order = { EW: 0, NS: 1, "?": 2, ED: 3, NEW: 4 };
+  const units = Object.keys(byUnit).sort((a, b) => order[byUnit[a].t] - order[byUnit[b].t] || natural(a, b));
+  $("#wkStats").innerHTML = `<h3>Numbers</h3><div class="scrollx" style="display:inline-block"><table>
+    <thead><tr><th></th><th class="n">To be seen (no *)</th><th class="n">Not to be seen (*)</th><th class="n">Total</th><th></th></tr></thead><tbody>
+    ${line("Old tower", "EW", "units ending in E or W" + (cfg.ewExtra.length ? ", " + esc(cfg.ewExtra.join(", ")) : ""))}
+    ${line("New tower", "NS", "units ending in N or S" + (cfg.nsExtra.length ? ", " + esc(cfg.nsExtra.join(", ")) : ""))}
+    ${line("ED", "ED", "admitted patients still in the ED")}
+    ${line("New admits", "NEW", "waiting to be seen")}
+    ${c.u["?"] + c.s["?"] ? line("Unknown unit", "?", "tower not recognized; add the unit under Settings on the Monday tab") : ""}
+    <tr><td><b>Total</b></td><td class="n"><b>${tot("u")}</b></td><td class="n"><b>${tot("s")}</b></td><td class="n"><b>${pts.length}</b></td><td></td></tr>
+    </tbody></table></div>
+    <details><summary>By unit</summary><div class="scrollx" style="display:inline-block"><table>
+    <thead><tr><th>Unit</th><th class="n">To be seen (no *)</th><th class="n">Not to be seen (*)</th><th class="n">Total</th></tr></thead><tbody>
+    ${units.map(u => `<tr><td>${esc(u)}</td><td class="n">${byUnit[u].u}</td><td class="n">${byUnit[u].s}</td><td class="n">${byUnit[u].u + byUnit[u].s}</td></tr>`).join("")}
+    </tbody></table></div></details>`;
+
+  // roster: every doctor on the list, with how many of their patients need to be seen
+  const by = {};
+  pts.forEach(p => {
+    if (isNewAdmit(p.prev) || isBlank(p.prev)) return;
+    const n = String(p.prev).trim(), L = parseLocation(p.loc, site, cfg);
+    const b = (by[n] ||= { u: 0, s: 0, units: {} });
+    if (isStar(p.star)) b.s++; else { b.u++; if (!L.isED) b.units[L.unit] = (b.units[L.unit] || 0) + 1; }
+  });
+  const prev = {}; document.querySelectorAll("#wkRoster select").forEach(s => prev[s.dataset.doc] = s.value);
+  const names = Object.keys(by).sort((a, b) => by[b].u - by[a].u || a.localeCompare(b));
+  $("#wkRoster").innerHTML = `<thead><tr><th>Doctor</th><th class="n">To be seen</th><th class="n">Starred</th><th>Where (to be seen, ward)</th><th>Weekend</th></tr></thead><tbody>` +
+    names.map(n => `<tr><td>${esc(n)}</td><td class="n">${by[n].u}</td><td class="n muted">${by[n].s}</td>
+      <td class="muted">${Object.entries(by[n].units).sort((a, b) => b[1] - a[1]).map(([u, k]) => `${esc(u)} ${k}`).join(" · ")}</td>
+      <td><select data-doc="${esc(n)}"><option value="leave">Leaving</option><option value="remain">Remain</option></select></td></tr>`).join("") + `</tbody>`;
+  document.querySelectorAll("#wkRoster select").forEach(s => { if (prev[s.dataset.doc]) s.value = prev[s.dataset.doc]; });
+  const blanks = WK.rows.map((r, i) => i).filter(i => isBlank(WK.rows[i][WK.cDoc]) && !isStar(WK.rows[i][WK.cStar]));
+  $("#wkLoadInfo").querySelectorAll(".extra").forEach(x => x.remove());
+  if (blanks.length) $("#wkLoadInfo").insertAdjacentHTML("beforeend", `<div class="box warn extra">${blanks.length} patient(s) to be seen have no doctor (row ${esc(blanks.slice(0, 30).map(i => i + 1).join(", "))}). They will be pooled and shared out like any other.</div>`);
+  $("#wkRosterCard").classList.remove("hidden"); $("#wkResultCard").classList.add("hidden");
+  wkRosterChanged();
+}
+function wkRoster() {
+  const remain = [...document.querySelectorAll("#wkRoster select")].filter(s => s.value === "remain").map(s => s.dataset.doc);
+  const newDocs = $("#wkNew").value.split(/[;\n]+/).map(x => x.trim()).filter(Boolean);
+  return { remain, newDocs, roamer: $("#wkRoamer").value || "auto" };
+}
+function wkRosterChanged() {
+  const r = wkRoster(), keep = $("#wkRoamer").value;
+  const pts = wkPatients().filter(p => !isStar(p.star) && !isNewAdmit(p.prev));
+  const site = commonSite(wkPatients().map(p => p.loc)), cfg = getCfg();
+  const towerOf = n => { const c = { EW: 0, NS: 0 }; pts.forEach(p => { if (String(p.prev).trim() === n) { const t = parseLocation(p.loc, site, cfg).tower; if (t in c) c[t]++; } }); return c.EW + c.NS ? (c.EW >= c.NS ? "old tower" : "new tower") : "no ward patients"; };
+  $("#wkRoamer").innerHTML = `<option value="auto">Automatic (a remaining doctor first)</option><option value="none">No roamer</option>` +
+    r.remain.map(n => `<option value="doc:${esc(n)}">${esc(n)} (${towerOf(n)})</option>`).join("") +
+    r.newDocs.map(n => `<option value="doc:${esc(n)}">${esc(n)} (new)</option>`).join("");
+  $("#wkRoamer").value = [...$("#wkRoamer").options].some(o => o.value === keep) ? keep : "auto";
+  const n = r.remain.length + r.newDocs.length;
+  $("#wkCountNote").textContent = `${n} rounding doctor${n === 1 ? "" : "s"} this weekend (${r.remain.length} remaining + ${r.newDocs.length} new)`;
+}
+$("#wkRoster").onchange = wkRosterChanged;
+$("#wkNew").oninput = wkRosterChanged;
+
+const wkShort = n => { const d = WK.result && WK.result.docs.find(x => x.name === n); return d && d.stay ? lastName(n) : n; };
+$("#wkRun").onclick = () => {
+  WK.cfg = getCfg();
+  WK.result = weekendAssign(wkPatients(), wkRoster(), WK.cfg);
+  const R = WK.result;
+  $("#wkFilter").innerHTML = `<option value="">All patients</option><option value="__todo">Only patients to be seen</option><option value="__blank">Only rows left blank</option>` +
+    R.docs.map(d => `<option value="${esc(d.name)}">${esc(wkShort(d.name))}</option>`).join("");
+  wkRender();
+  $("#wkResultCard").classList.remove("hidden");
+  $("#wkResultCard").scrollIntoView({ behavior: "smooth" });
+};
+$("#wkFilter").onchange = () => wkRender();
+
+function wkRender() {
+  const R = WK.result, P = R.P;
+  const todo = P.filter(p => p.todo);
+  const units = [...new Set(todo.map(p => p.unit))].sort((a, b) => (todo.find(p => p.unit === a).tower === "NS") - (todo.find(p => p.unit === b).tower === "NS") || natural(a, b));
+  const cnt = {}; R.docs.forEach(d => cnt[d.name] = { total: 0, EW: 0, NS: 0 });
+  todo.forEach(p => { const c = cnt[R.doctor[p.i]]; if (!c) return; c[p.unit] = (c[p.unit] || 0) + 1; c.total++; c[p.tower]++; });
+  $("#wkSummary").innerHTML = `<thead><tr><th>Doctor</th><th></th><th class="n">Total</th><th class="n">Old tower</th><th class="n">New tower</th>${units.map(u => `<th class="n">${esc(u)}</th>`).join("")}</tr></thead><tbody>` +
+    R.docs.map(d => `<tr><td><b>${esc(wkShort(d.name))}</b></td><td class="muted">${d.stay ? "Remaining" : "New"}${R.roamer === d.name ? ", roamer" : ""}</td><td class="n total">${cnt[d.name].total}</td>
+      <td class="n">${cnt[d.name].EW || "·"}</td><td class="n">${cnt[d.name].NS || "·"}</td>
+      ${units.map(u => `<td class="n ${cnt[d.name][u] ? "" : "zero"}">${cnt[d.name][u] || "·"}</td>`).join("")}</tr>`).join("") +
+    `<tr><td><b>All to be seen</b></td><td></td><td class="n total">${todo.length}</td><td class="n">${todo.filter(p => p.tower === "EW").length}</td><td class="n">${todo.filter(p => p.tower === "NS").length}</td>${units.map(u => `<td class="n">${todo.filter(p => p.unit === u).length}</td>`).join("")}</tr></tbody>`;
+  const blank = { s: P.filter(p => p.star).length, ed: P.filter(p => !p.star && p.isED).length, nw: P.filter(p => !p.star && p.isNew).length };
+  const unassigned = todo.filter(p => !R.doctor[p.i]).length;
+  $("#wkWarnings").innerHTML = R.warnings.map(w => `<div class="box warn">⚠ ${esc(w)}</div>`).join("") + R.info.map(w => `<div class="box ok">${esc(w)}</div>`).join("") +
+    `<div class="box ok">Left blank for now: ${blank.s} starred, ${blank.ed} ED and ${blank.nw} new admit(s) to be seen.${unassigned ? ` ${unassigned} other patient(s) were not assigned.` : ""}</div>`;
+  const f = $("#wkFilter").value;
+  const show = p => !f || (f === "__todo" ? p.todo : f === "__blank" ? !R.doctor[p.i] : R.doctor[p.i] === f);
+  const opts = R.docs.map(d => d.name);
+  $("#wkPatients").innerHTML = `<thead><tr><th class="n">Row</th><th>Label</th><th>Location</th><th>Doctor</th><th>Suggested</th><th>Why</th></tr></thead><tbody>` +
+    P.filter(show).map(p => `<tr class="${p.star ? "star" : R.doctor[p.i] && R.doctor[p.i] !== p.prev ? "changed" : ""}"><td class="n muted">${p.i + 1}</td><td>${esc(WK.rows[p.i][WK.cStar])}</td><td>${esc(WK.rows[p.i][WK.cLoc])}</td><td class="muted">${esc(WK.rows[p.i][WK.cDoc])}</td>
+      <td>${p.todo ? `<select data-i="${p.i}">${(R.doctor[p.i] ? [] : [""]).concat(opts).map(n => `<option value="${esc(n)}" ${n === R.doctor[p.i] ? "selected" : ""}>${esc(n ? wkShort(n) : "(none)")}</option>`).join("")}</select>` : `<span class="muted">${p.star ? "not to be seen" : p.isED ? "ED, left blank" : p.isNew ? "new admit, left blank" : "left blank"}</span>`}</td>
+      <td class="muted">${esc(R.reason[p.i])}</td></tr>`).join("") + `</tbody>`;
+}
+$("#wkPatients").onchange = e => {
+  const i = +e.target.dataset.i; if (isNaN(i)) return;
+  WK.result.doctor[i] = e.target.value; WK.result.reason[i] = "Changed by hand"; wkRender();
+};
+
+function wkFinal(i) { const prev = String(WK.rows[i][WK.cDoc] || "").trim(); return WK.result.docs.some(d => d.stay && d.name === prev) ? prev : ""; }
+function wkExportRows() {
+  const swap = (r, fin, sug) => [...r.slice(0, WK.cDoc), fin, sug, ...r.slice(WK.cDoc + 1)];
+  const rows = WK.rows.map((r, i) => swap(r, wkFinal(i), WK.result.doctor[i] ? wkShort(WK.result.doctor[i]) : ""));
+  return WK.header ? [swap(WK.header, "Final", "Suggested"), ...rows] : rows;
+}
+const wkMsg = m => { $("#wkCopied").textContent = m; setTimeout(() => $("#wkCopied").textContent = "", 4000); };
+async function wkCopy(t, m) {
+  try { await navigator.clipboard.writeText(t); }
+  catch (e) { const ta = document.createElement("textarea"); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+  wkMsg(m);
+}
+$("#wkCopyCol").onclick = () => wkCopy(WK.rows.map((r, i) => wkFinal(i) + "\t" + (WK.result.doctor[i] ? wkShort(WK.result.doctor[i]) : "")).join("\n"), `Copied ${WK.rows.length} rows (Final, Suggested). Paste into the first patient's row of the doctor column.`);
+$("#wkCopyAll").onclick = () => wkCopy(wkExportRows().map(r => r.map(c => String(c).replace(/[\t\r\n]+/g, " ")).join("\t")).join("\n"), "Copied the whole table.");
+$("#wkDl").onclick = () => {
+  const csv = wkExportRows().map(r => r.map(csvCell).join(",")).join("\r\n");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["﻿" + csv], { type: "text/csv" }));
+  a.download = `weekend_assignments_${new Date().toISOString().slice(0, 10)}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+};
 </script>
 </body>
 </html>

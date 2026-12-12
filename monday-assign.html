@@ -1033,6 +1033,8 @@ function wkBuild() {
   const blanks = WK.rows.map((r, i) => i).filter(i => isBlank(WK.rows[i][WK.cDoc]) && !isStar(WK.rows[i][WK.cStar]));
   $("#wkLoadInfo").querySelectorAll(".extra").forEach(x => x.remove());
   if (blanks.length) $("#wkLoadInfo").insertAdjacentHTML("beforeend", `<div class="box warn extra">${blanks.length} patient(s) to be seen have no doctor (row ${esc(blanks.slice(0, 30).map(i => i + 1).join(", "))}). They will be pooled and shared out like any other.</div>`);
+  const starED = WK.rows.map((r, i) => i).filter(i => isStar(WK.rows[i][WK.cStar]) && parseLocation(WK.rows[i][WK.cLoc], site, cfg).isED);
+  if (starED.length) $("#wkLoadInfo").insertAdjacentHTML("beforeend", `<div class="box warn extra">${starED.length} ED patient(s) are marked "*" (row ${esc(starED.slice(0, 30).map(i => i + 1).join(", "))}). ED patients all need to be seen, so please check the label.</div>`);
   $("#wkRosterCard").classList.remove("hidden"); $("#wkResultCard").classList.add("hidden");
   wkRosterChanged();
 }
